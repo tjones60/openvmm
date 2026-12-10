@@ -54,6 +54,7 @@ use vmcore::reference_time::ReferenceTimeSource;
 use zerocopy::FromZeros;
 
 use crate::MshvIsolationTypeState;
+use crate::PageAlignedBuffer;
 pub(super) use cca::CcaError;
 pub(super) use cca::CcaPartitionState;
 
@@ -620,6 +621,56 @@ impl MshvProcessor<'_> {
         Ok(())
     }
 
+    async fn handle_mmio_intercept(
+        &mut self,
+        message: &HvMessage,
+        dev: &impl CpuIo,
+    ) -> Result<(), VpHaltReason> {
+        let info = message.as_message::<hvdef::HvArm64MmioInterceptMessage>();
+        let gpa = info.guest_physical_address;
+        let mut len = info.access_size;
+        let mut data = PageAlignedBuffer::new(len as usize);
+
+        match info.header.intercept_access_type {
+            hvdef::HvInterceptAccessType::WRITE => {
+                dev.write_mmio(
+                    self.vpindex,
+                    self.partition.mmio_address(gpa),
+                    &info.data[..len as usize],
+                )
+                .await;
+                len = 0;
+            }
+            hvdef::HvInterceptAccessType::READ => {
+                assert!(len <= 8);
+                dev.read_mmio(
+                    self.vpindex,
+                    self.partition.mmio_address(gpa),
+                    data.as_mut_bytes(),
+                )
+                .await;
+            }
+            iat => {
+                return Err(
+                    dev.fatal_error(format!("invalid mmio intercept access type: {iat:?}").into())
+                );
+            }
+        }
+
+        let payload = mshv_bindings::mshv_complete_intercept {
+            data_size: len,
+            reserved: 0,
+            data: data.as_ptr() as u64,
+            ..Default::default()
+        };
+        self.runner
+            .vcpufd
+            .complete_intercept_ioctl(&payload)
+            .map_err(|e| dev.fatal_error(e.into()))?;
+
+        Ok(())
+    }
+
     fn handle_hypercall_intercept(&mut self, message: &HvMessage) {
         let info = message.as_message::<hvdef::HvArm64HypercallInterceptMessage>();
 
@@ -746,10 +797,11 @@ impl MshvProcessor<'_> {
             HvMessageType::HvMessageTypeUnrecoverableException => {
                 return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
             }
-            HvMessageType::HvMessageTypeUnmappedGpa
-            | HvMessageType::HvMessageTypeGpaIntercept
-            | HvMessageType::HvMessageTypeMmioIntercept => {
+            HvMessageType::HvMessageTypeUnmappedGpa | HvMessageType::HvMessageTypeGpaIntercept => {
                 self.handle_memory_intercept(exit, dev).await?;
+            }
+            HvMessageType::HvMessageTypeMmioIntercept => {
+                self.handle_mmio_intercept(exit, dev).await?;
             }
             HvMessageType::HvMessageTypeSynicSintDeliverable => {
                 let info = exit.as_message::<hvdef::HvArm64SynicSintDeliverableMessage>();

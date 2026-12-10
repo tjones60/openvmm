@@ -119,64 +119,6 @@ impl MshvProcessor<'_> {
     }
 }
 
-struct PageAlignedBuffer {
-    ptr: NonNull<u8>,
-    len: usize,
-    layout: std::alloc::Layout,
-}
-
-impl PageAlignedBuffer {
-    fn page_size() -> usize {
-        static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
-        // SAFETY: sysconf(_SC_PAGESIZE) is always safe to call.
-        *PAGE_SIZE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize)
-    }
-
-    fn new(len: usize) -> Self {
-        let page_size = Self::page_size();
-        let layout = std::alloc::Layout::from_size_align(len, page_size)
-            .unwrap()
-            .pad_to_align();
-        // SAFETY: layout has non-zero size and page alignment.
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-        let Some(ptr) = NonNull::new(ptr) else {
-            std::alloc::handle_alloc_error(layout);
-        };
-        Self { ptr, len, layout }
-    }
-
-    fn aligned_len(&self) -> usize {
-        self.layout.size()
-    }
-
-    fn as_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr()
-    }
-
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr.as_ptr()
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        // SAFETY: ptr is valid for layout.size() >= self.len bytes and is
-        // uniquely owned.
-        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len) }
-    }
-
-    fn as_mut_bytes(&mut self) -> &mut [u8] {
-        // SAFETY: ptr is valid for layout.size() >= self.len bytes, and &mut
-        // self guarantees exclusive access.
-        unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr(), self.len) }
-    }
-}
-
-impl Drop for PageAlignedBuffer {
-    fn drop(&mut self) {
-        // SAFETY: ptr was allocated with this layout via alloc_zeroed.
-        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
-    }
-}
-
 impl AccessVpState for &'_ mut MshvProcessor<'_> {
     type Error = Error;
 
